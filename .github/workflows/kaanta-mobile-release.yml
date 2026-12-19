@@ -1,0 +1,272 @@
+name: Kaanta Mobile Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Upload job ID from Kaanta Release Worker'
+        required: true
+        type: string
+      release_notes:
+        description: 'Optional release notes'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kaanta-release-publisher
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout release repository
+        uses: actions/checkout@v6
+
+      - name: Download source ZIP from Cloudflare
+        shell: pwsh
+        env:
+          WORKER_URL: ${{ secrets.KAANTA_RELEASE_WORKER_URL }}
+          BRIDGE_SECRET: ${{ secrets.KAANTA_RELEASE_BRIDGE_SECRET }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WORKER_URL) -or [string]::IsNullOrWhiteSpace($env:BRIDGE_SECRET)) { throw 'GitHub secrets missing: KAANTA_RELEASE_WORKER_URL / KAANTA_RELEASE_BRIDGE_SECRET' }
+          $ProgressPreference = 'SilentlyContinue'
+          $base = $env:WORKER_URL.TrimEnd('/')
+          $ok = $false
+          for ($i = 1; $i -le 8 -and -not $ok; $i++) {
+            try {
+              Invoke-WebRequest -Uri "$base/api/build-input?job_id=$($env:JOB_ID)" -Headers @{ Authorization = "Bearer $($env:BRIDGE_SECRET)" } -OutFile "$env:GITHUB_WORKSPACE\source.zip"
+              $ok = $true
+            } catch {
+              Write-Host "Download koshish $i fail: $($_.Exception.Message)"
+              Start-Sleep -Seconds 10
+            }
+          }
+          if (-not $ok) { throw 'Cloudflare se source ZIP download nahi hui.' }
+          if ((Get-Item "$env:GITHUB_WORKSPACE\source.zip").Length -lt 100) { throw 'Downloaded ZIP is empty or invalid.' }
+
+      # Python version: Kaanta PC jaisa. Default 3.8 (32-bit): Windows 7 se Windows 11 tak sab par chalti hai.
+      # Badalna ho to GitHub repo: Settings > Secrets and variables > Actions > Variables:
+      #   KAANTA_PY_VERSION (misal 3.12)  aur  KAANTA_PY_ARCH (x86 ya x64)
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ vars.KAANTA_PY_VERSION || '3.8' }}
+          architecture: ${{ vars.KAANTA_PY_ARCH || 'x86' }}
+
+      - name: Prepare source and verify version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          @'
+          import os, re, sys, zipfile, pathlib, subprocess
+          root = pathlib.Path(os.environ['GITHUB_WORKSPACE'])
+          work = root / 'release_src'
+          work.mkdir(exist_ok=True)
+          with zipfile.ZipFile(root / 'source.zip') as z:
+              infos = []
+              for i in z.infolist():
+                  n = i.filename.replace('\\', '/')
+                  if n.endswith('/') or '__MACOSX/' in n or '/__pycache__/' in ('/' + n) or n.endswith('.pyc'):
+                      continue
+                  infos.append((i, n))
+              names = [n for _, n in infos]
+              cands = sorted([n for n in names if n.split('/')[-1] == 'updater.py'], key=len)
+              if not cands:
+                  raise SystemExit('ZIP mein updater.py nahi mili (update wala system nahi laga). Poora Kaanta source ZIP select karein.')
+              prefix = cands[0][:-len('updater.py')]
+              members = [(i, n) for i, n in infos if n.startswith(prefix)]
+              have = set(n[len(prefix):] for _, n in members)
+              for required in ('weighbridge_app.py', 'icon.ico', 'cloud_sync.py', 'qr_encoder.py'):
+                  if required not in have:
+                      raise SystemExit('App folder mein ' + required + ' nahi mili.')
+              parent = prefix.rstrip('/')
+              parent = parent.rsplit('/', 1)[0] + '/' if '/' in parent else ''
+              req = None
+              for c in (parent + 'requirements.txt', prefix + 'requirements.txt'):
+                  if c in names:
+                      req = c
+                      break
+              if req is None:
+                  raise SystemExit('requirements.txt nahi mili (Weighbridge_Installer/requirements.txt).')
+              base = work.resolve()
+              for i, n in members:
+                  dest = (work / n[len(prefix):]).resolve()
+                  if base != dest and base not in dest.parents:
+                      raise SystemExit('Unsafe ZIP path.')
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(z.read(i))
+              (root / 'requirements.txt').write_bytes(z.read([i for i, n in infos if n == req][0]))
+          txt = (work / 'updater.py').read_text(encoding='utf-8-sig')
+          m = re.search(r'^\s*VERSION\s*=\s*[\'"]([^\'"]+)[\'"]', txt, re.M)
+          if not m:
+              raise SystemExit('updater.py mein VERSION nahi mila.')
+          version = m.group(1).strip()
+          if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', version):
+              raise SystemExit('VERSION sirf numbers aur dots ka ho (misal 3.4). Mila: ' + version)
+          def nums(v):
+              return tuple(int(x) for x in v.split('.'))
+          tags = []
+          res = subprocess.run(['gh', 'release', 'list', '--repo', os.environ['GITHUB_REPOSITORY'], '--limit', '50', '--json', 'tagName', '--jq', '.[].tagName'], capture_output=True, text=True)
+          if res.returncode == 0:
+              for t in res.stdout.split():
+                  t = t.strip().lstrip('vV')
+                  if re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', t):
+                      tags.append(t)
+          else:
+              print('WARNING: GitHub releases ki list nahi mili:', res.stderr.strip())
+          if tags:
+              newest = max(tags, key=nums)
+              if nums(version) <= nums(newest):
+                  raise SystemExit('ZIP ka version ' + version + ' pehle se release hai ya purana hai (sab se naya: ' + newest + '). updater.py mein VERSION barhayein (misal ' + newest + ' ke baad agla), phir nayi ZIP upload karein.')
+          mods = sorted(set(p.stem for p in work.glob('*.py') if p.stem.isidentifier() and p.stem != 'weighbridge_app'))
+          hidden = ['win32print', 'win32ui', 'win32con', 'pywintypes', 'serial.tools.list_ports', 'PIL.ImageTk', 'PIL.ImageWin', 'PIL.ImageDraw']
+          hidden += [x for x in mods if x not in hidden]
+          (root / 'hidden-imports.txt').write_text('\n'.join(hidden), encoding='utf-8')
+          (root / 'chosen-version.txt').write_text(version, encoding='utf-8')
+          print('Verified new release version:', version, '| latest GitHub:', max(tags, key=nums) if tags else 'none')
+          print('App modules:', ', '.join(mods))
+          '@ | Set-Content -Encoding UTF8 prepare_release.py
+          python prepare_release.py
+          if ($LASTEXITCODE -ne 0) { throw 'ZIP validation/version check fail ho gaya.' }
+
+      - name: Install requirements
+        id: req1
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Python requirements install nahi hue.' }
+
+      # Agar requirements purane Python (3.8) par install na hon to ye naye Python 3.12 (64-bit) par khud dobara koshish karta hai.
+      - name: Set up fallback Python 3.12
+        if: ${{ steps.req1.outcome == 'failure' && vars.KAANTA_PY_VERSION == '' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+
+      - name: Install requirements (fallback Python)
+        if: ${{ steps.req1.outcome == 'failure' && vars.KAANTA_PY_VERSION == '' }}
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Python requirements install nahi hue (dono Python par).' }
+
+      - name: Stop if requirements failed
+        if: ${{ steps.req1.outcome == 'failure' && vars.KAANTA_PY_VERSION != '' }}
+        shell: pwsh
+        run: throw 'Python requirements install nahi hue. requirements.txt aur KAANTA_PY_VERSION check karein.'
+
+      - name: Check source and install PyInstaller
+        shell: pwsh
+        run: |
+          $info = python -c "import sys,struct;print('Python %s (%d-bit)' % (sys.version.split()[0], struct.calcsize('P')*8))"
+          Write-Host $info
+          Set-Content -Path pyinfo.txt -Value $info
+          python -m compileall -q release_src
+          if ($LASTEXITCODE -ne 0) { throw 'Source mein syntax error hai (is Python version par). Software ka code check karein.' }
+          python -m PyInstaller --version
+          if ($LASTEXITCODE -ne 0) {
+            python -m pip install pyinstaller
+            if ($LASTEXITCODE -ne 0) { throw 'PyInstaller install nahi hua.' }
+          }
+
+      - name: Build Windows EXE
+        shell: pwsh
+        run: |
+          $hidden = @()
+          foreach ($h in (Get-Content hidden-imports.txt)) { if ($h.Trim()) { $hidden += @('--hidden-import', $h.Trim()) } }
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name 'Malik Brothers Weighing' --icon release_src/icon.ico --add-data 'release_src/icon.ico;.' @hidden release_src/weighbridge_app.py
+          if ($LASTEXITCODE -ne 0) { throw 'Windows EXE build fail ho gayi.' }
+          $built = 'dist/Malik Brothers Weighing.exe'
+          if (!(Test-Path $built)) { throw 'EXE output nahi mili.' }
+          Copy-Item $built 'dist/MalikBrothersWeighing.exe' -Force
+          Remove-Item $built -Force
+          if ((Get-Item 'dist/MalikBrothersWeighing.exe').Length -lt 1000000) { throw 'EXE ka size bohat chhota hai, build theek nahi.' }
+
+      - name: Smoke test (EXE start hoti hai ya nahi)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath 'dist/MalikBrothersWeighing.exe' -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) {
+            Write-Host "::warning::EXE 15 second ke andar band ho gayi (exit code $($p.ExitCode)). Release se pehle test PC par zaroor chala kar dekhein."
+          } else {
+            Write-Host 'EXE theek start ho gayi.'
+          }
+          Get-Process -Name 'MalikBrothersWeighing' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+      - name: Create version.json
+        shell: pwsh
+        run: |
+          $version = (Get-Content chosen-version.txt -Raw).Trim()
+          $exe = Get-Item 'dist/MalikBrothersWeighing.exe'
+          $sha = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          @{ version=$version; file='MalikBrothersWeighing.exe'; sha256=$sha; size=[long]$exe.Length } | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 'dist/version.json'
+          Get-Content 'dist/version.json'
+
+      - name: Publish GitHub Release (stable)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          $version = (Get-Content chosen-version.txt -Raw).Trim()
+          $tag = "v$version"
+          $py = (Get-Content pyinfo.txt -Raw).Trim()
+          $notes = $env:RELEASE_NOTES
+          if ([string]::IsNullOrWhiteSpace($notes)) { $notes = "Kaanta Software $version - automatic mobile release." }
+          $notes = $notes.Trim() + "`n`n(Build: $py)"
+          gh release create $tag 'dist/MalikBrothersWeighing.exe' 'dist/version.json' --title "Kaanta Software $version" --notes $notes --latest
+          if ($LASTEXITCODE -ne 0) {
+            $n = gh release view $tag --json assets --jq '.assets | length' 2>$null
+            if ($LASTEXITCODE -eq 0 -and [int]$n -lt 2) { gh release delete $tag --yes --cleanup-tag 2>$null }
+            throw 'GitHub Release publish nahi hui. Dobara koshish karein (adhoori release khud hata di gayi hai).'
+          }
+
+      - name: Verify published release
+        shell: pwsh
+        run: |
+          $version = (Get-Content chosen-version.txt -Raw).Trim()
+          $local = Get-Content 'dist/version.json' -Raw | ConvertFrom-Json
+          $u = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/v$version/version.json"
+          $remote = $null
+          for ($i = 1; $i -le 5 -and -not $remote; $i++) {
+            try {
+              $c = (Invoke-WebRequest -Uri $u -UseBasicParsing).Content
+              if ($c -is [byte[]]) { $c = [System.Text.Encoding]::UTF8.GetString($c) }
+              $remote = $c.TrimStart([char]0xFEFF) | ConvertFrom-Json
+            } catch { Start-Sleep -Seconds 6 }
+          }
+          if (-not $remote) { Write-Host '::warning::Published version.json check nahi ho saka (repository private ho sakti hai). Release ban chuki hai.'; exit 0 }
+          if ($remote.version -ne $local.version -or $remote.sha256 -ne $local.sha256) { throw 'Published version.json match nahi karta. Release check karein.' }
+          Write-Host "Release v$version verified: SHA-256 match."
+
+      - name: Remove uploaded source ZIP
+        if: always()
+        shell: pwsh
+        env:
+          WORKER_URL: ${{ secrets.KAANTA_RELEASE_WORKER_URL }}
+          BRIDGE_SECRET: ${{ secrets.KAANTA_RELEASE_BRIDGE_SECRET }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          if ($env:WORKER_URL -and $env:BRIDGE_SECRET -and $env:JOB_ID) {
+            try { Invoke-RestMethod -Method Post -Uri "$($env:WORKER_URL.TrimEnd('/'))/api/finish" -Headers @{ Authorization = "Bearer $($env:BRIDGE_SECRET)" } -ContentType 'application/json' -Body (@{job_id=$env:JOB_ID}|ConvertTo-Json) | Out-Null } catch { Write-Host 'Temporary upload cleanup will be handled later.' }
+          }
+
+
+
+
+
+
+
